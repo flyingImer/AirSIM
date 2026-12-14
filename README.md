@@ -1,5 +1,7 @@
 # AirSIM — Android 与 iPhone / Apple Watch 跨设备通话、短信和 VoWLAN
 
+> **C2 实验分支**　[两部手机直连与 Apple 唤醒](experiments/direct-wake/README.md) 仅随本分支源码构建，原版下载包不含 C2。
+
 [Apps v0.9.11 · Android 157 / iOS 218](docs/releases/0.9.11.md)：配对后设备保存、Wi-Fi 与热点连接、加密短信接收和重复提醒修复。纯本地跨端协商及零 Relay 流量仍未完成端到端验收；请阅读发布限制。AVF Linux Agent 保持 v0.4.7。
 
 本版包含 [APNs 接听后的本地音频启动竞态修正](docs/vowlan-first-call-startup.md)。前后台重启轮询不再撤销同一通话的音频启动，真正挂断、媒体归属／锁定路由变化和 CallKit 停用仍会使其失效。

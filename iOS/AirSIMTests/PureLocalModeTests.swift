@@ -153,6 +153,17 @@ private extension PureLocalStatus {
 }
 
 final class DirectWakeTests: XCTestCase {
+    func testGenericSMSOpensTheInboxOnceWithoutReusingAnOldSender() throws {
+        let name = "AirSIM.C2.tests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        IncomingSMSPresentationRequest.markPending(sender: "fixture", defaults: defaults)
+        IncomingSMSPresentationRequest.markInbox(defaults: defaults)
+        XCTAssertNil(IncomingSMSPresentationRequest.consume(defaults: defaults))
+        XCTAssertTrue(IncomingSMSPresentationRequest.consumeInbox(defaults: defaults))
+        XCTAssertFalse(IncomingSMSPresentationRequest.consumeInbox(defaults: defaults))
+    }
+
     func testReplyIsBoundToOperationAndRequest() throws {
         let secret = Data(repeating: 7, count: 32)
         let key = DirectWakeWire.key(secret, operation: "register")

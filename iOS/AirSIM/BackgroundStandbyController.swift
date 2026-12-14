@@ -100,6 +100,18 @@ enum IncomingCallPresentationRequest {
 /// 通知点开后 SwiftUI 首屏可能尚未订阅事件；只保存发件人，不持久化短信正文。
 enum IncomingSMSPresentationRequest {
     static let key = "airsim.pending-sms-sender"
+    private static let inboxKey = "airsim.c2.pending-inbox"
+
+    static func markInbox(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+        defaults.set(true, forKey: inboxKey)
+    }
+
+    static func consumeInbox(defaults: UserDefaults = .standard) -> Bool {
+        let pending = defaults.bool(forKey: inboxKey)
+        defaults.removeObject(forKey: inboxKey)
+        return pending
+    }
 
     static func markPending(sender: String, defaults: UserDefaults = .standard) {
         defaults.set(sender, forKey: key)
@@ -349,6 +361,14 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             // Delivery, dismissal and unrelated actions are not evidence of reading.
             guard actionIdentifier == UNNotificationDefaultActionIdentifier else {
                 completionHandler(); return
+            }
+            if isRemoteSMS, DirectWakeBinding.current != nil {
+                // No sender or delivery ID is included in a C2 alert. Open the
+                // authenticated inbox without marking an arbitrary message read.
+                IncomingSMSPresentationRequest.markInbox()
+                NotificationCenter.default.post(name: .airsimOpenSMSConversation, object: nil)
+                completionHandler()
+                return
             }
             let target = IncomingSMSNotificationTarget.resolve(
                 userInfo: request.content.userInfo, requestIdentifier: request.identifier,
@@ -1191,7 +1211,9 @@ final class IncomingSMSNotifier {
     }
 
     func notify(message: SMSMessage, displayName: String, appIsActive: Bool) {
-        guard !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
+        // The generic Apple alert owns C2 notifications. A concurrent local
+        // poll must not add a second banner containing the sender or a code.
+        guard DirectWakeBinding.current == nil, !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
         guard !coordinator.hasPush(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
 
@@ -1225,6 +1247,7 @@ final class IncomingSMSNotifier {
     }
 
     private func post(message: SMSMessage, displayName: String) {
+        guard DirectWakeBinding.current == nil else { return }
         guard let claim = coordinator.claimLocal(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
         notifiedMessageIDs.append(message.id)

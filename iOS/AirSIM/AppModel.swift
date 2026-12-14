@@ -1656,6 +1656,7 @@ final class AppModel: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: "请先结束当前通话，再删除配对设备"])
         }
         // Block before awaiting unpair, so delayed discovery/status callbacks cannot restore it.
+        if DirectWakeBinding.current?.agentID == agentID { VoIPPushController.shared.configureDirectWake(false) }
         PairedAndroidDeviceStore.forget(agentID)
         SMSSIMPreference.forget(agentID: agentID)
         voWLANSIMTelemetry.removeValue(forKey: agentID)
@@ -2751,6 +2752,9 @@ final class AppModel: ObservableObject {
     }
 
     func setConnectionMode(_ mode: AirSIMConnectionMode) {
+        if mode != .vowlan, !(UserDefaults.standard.string(forKey: DirectWakeBinding.key) ?? "").isEmpty {
+            VoIPPushController.shared.configureDirectWake(false)
+        }
         ConnectionModePreference.set(mode)
         // Explicit cloud/automatic media needs Relay signaling; VoWLAN keeps
         // whatever notification choice the user made.
@@ -5671,12 +5675,18 @@ extension AppModel: CallKitActionHandling {
                 }
                 // Resolve the authenticated backend call before adopting a PushKit-first
                 // presentation. Never identify a call by its phone number or timing.
-                var status = try await vowlanAPI.callStatus()
+                var status: CallStatus
                 var resolvedPushIdentity = false
-                if let pushedCall,
-                   ![status.active?.id, status.active?.androidID].compactMap({ $0 }).contains(pushedCall.callID) {
-                    status = try await vowlanAPI.resolvePushedCall(pushedCall)
+                if let pushedCall, pushedCall.directWake {
+                    status = try await vowlanAPI.resolveDirectWake(pushedCall)
                     resolvedPushIdentity = true
+                } else {
+                    status = try await vowlanAPI.callStatus()
+                    if let pushedCall,
+                       ![status.active?.id, status.active?.androidID].compactMap({ $0 }).contains(pushedCall.callID) {
+                        status = try await vowlanAPI.resolvePushedCall(pushedCall)
+                        resolvedPushIdentity = true
+                    }
                 }
                 guard isCurrent() else { throw CancellationError() }
                 guard status.lastPollError.isEmpty, let incoming = status.active,
@@ -5766,6 +5776,13 @@ extension AppModel: CallKitActionHandling {
         audio.stopCallTone()
         let wasRinging = callLifecycleSnapshot.state == .ringing
         let pushedCall = callKit.currentIncomingPush
+        if let push = pushedCall, push.directWake {
+            guard let (api, _) = await waitForLocalIncomingRoute() else { throw CallKitBridgeError.noReachableTransport }
+            _ = try await api.resolveDirectWake(push)
+            guard callKit.currentSystemCallUUID == push.uuid else { throw DeviceCallRoutingError.stale }
+            _ = try await api.rejectCall(callID: push.callID)
+            return
+        }
         let endRoute = CallKitEndDecision.route(
             transport: currentCallTransport,
             cloudSessionPrepared: IPhoneCloudCallSession.shared.isPrepared,

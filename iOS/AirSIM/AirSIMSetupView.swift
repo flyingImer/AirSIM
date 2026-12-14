@@ -647,6 +647,8 @@ struct AirSIMSettingsView: View {
     @State private var networkPrefixError: String?
     @AppStorage(RelayEgressGate.persistenceKey) private var pureLocalEnabled = false
     @State private var pureLocalBusy = false
+    @AppStorage(DirectWakeBinding.key) private var directPairing = ""
+    @AppStorage(DirectWakeBinding.statusKey) private var directStatus = ""
     @State private var pureLocalError: String?
     @State private var requestedPureLocalMode: Bool?
     @State private var diagnosticCloudOnline: Bool?
@@ -854,6 +856,22 @@ struct AirSIMSettingsView: View {
             }
         case .relay: relaySections
         case .calls:
+            Section {
+                Toggle("直连 + Apple 唤醒（C2）", isOn: Binding(
+                    get: { !directPairing.isEmpty },
+                    set: { VoIPPushController.shared.configureDirectWake($0) }
+                ))
+                .disabled(updateCallBusy || pureLocalBusy || (directPairing.isEmpty && DirectWakeBinding.eligible == nil))
+                if !directPairing.isEmpty {
+                    Button("重新登记本机令牌") { VoIPPushController.shared.configureDirectWake(true) }
+                        .disabled(updateCallBusy || DirectWakeBinding.current == nil)
+                    Text((Bundle.main.bundleIdentifier ?? "") + " · " + APNsEnvironment.current)
+                        .font(.caption).textSelection(.enabled)
+                }
+                if !directStatus.isEmpty { Text(directStatus).font(.footnote) }
+            } footer: {
+                Text("先开启纯本地模式，选择 VoWLAN，并只配对一台 Android。另行允许 Android 直连 Apple 发送来电和新短信提示。短信正文和号码不进入推送。关闭时请保持两端在线。")
+            }
             Section {
                 Toggle(isOn: Binding(get: { !pureLocalEnabled && cloudSignalingEnabled }, set: {
                     cloudSignalingEnabled = $0
@@ -1564,6 +1582,7 @@ struct AirSIMSettingsView: View {
             model.setConnectionMode(.localDual)
         } else {
             do {
+                if !directPairing.isEmpty { VoIPPushController.shared.configureDirectWake(false) }
                 try RelayEgressGate.shared.enableAfterRestore()
                 RelayEgressGate.shared.setPersistentBlocked(false)
                 pureLocalEnabled = false

@@ -3831,7 +3831,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func rejectDirectWake(_ push: IncomingVoIPCall) async throws {
+        guard let (api, _) = await waitForLocalIncomingRoute() else { throw CallKitBridgeError.noReachableTransport }
+        guard let target = try await api.resolveDirectWake(push).active?.id,
+              callKit.currentSystemCallUUID == push.uuid else { throw DeviceCallRoutingError.stale }
+        _ = try await api.rejectCall(callID: target)
+    }
+
     private func rejectUsingAvailableTransport() async throws {
+        if let push = callKit.currentIncomingPush ?? pushedCallIdentity, push.directWake {
+            try await rejectDirectWake(push)
+            return
+        }
         if ConnectionModePreference.selected() == .cloud {
             await IPhoneCloudCallSession.shared.end()
             return
@@ -5777,10 +5788,7 @@ extension AppModel: CallKitActionHandling {
         let wasRinging = callLifecycleSnapshot.state == .ringing
         let pushedCall = callKit.currentIncomingPush
         if let push = pushedCall, push.directWake {
-            guard let (api, _) = await waitForLocalIncomingRoute() else { throw CallKitBridgeError.noReachableTransport }
-            _ = try await api.resolveDirectWake(push)
-            guard callKit.currentSystemCallUUID == push.uuid else { throw DeviceCallRoutingError.stale }
-            _ = try await api.rejectCall(callID: push.callID)
+            try await rejectDirectWake(push)
             return
         }
         let endRoute = CallKitEndDecision.route(

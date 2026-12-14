@@ -57,10 +57,10 @@ try {
         const o=JSON.parse(text)
         if(isCall) {
           assert.match(o.call_id,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
-          assert.deepEqual(o,{aps:{'content-available':1},event:'incoming_call',agent_id:'android-123456abcdef123456abcdef',
+          assert.deepEqual(o,{aps:{'content-available':1},event:'incoming_call',direct_wake:true,agent_id:'android-123456abcdef123456abcdef',
             call_id:o.call_id,call_uuid:o.call_id,generation:1,expires_at:iat+25})
         } else {
-          assert.deepEqual(o,{aps:{alert:{title:'AirSIM',body:'有新短信，点按查看'},sound:'default'}})
+          assert.deepEqual(o,{event:'incoming_sms',aps:{alert:{title:'AirSIM',body:'有新短信，点按查看'},sound:'default'}})
         }
         stream.respond({':status':k===3?410:200,'content-type':'application/json'})
         stream.end(k===3?'{"reason":"Unregistered"}':'')

@@ -95,6 +95,18 @@ public final class VoWLANControlGateway implements Closeable {
                 respond(peer, 401, "{\"error\":\"authentication_failed\"}");
                 return;
             }
+            if (request.path.equals("/api/push/direct-register") || request.path.equals("/api/push/direct-resolve")) {
+                String result;
+                try {
+                    result = DirectWakeProvider.control(context, matched,
+                            request.path.substring("/api/push/direct-".length()), request.body);
+                } catch (Exception | LinkageError rejected) {
+                    respond(peer, 409, "{\"error\":\"direct_wake_unavailable\"}");
+                    return;
+                }
+                respond(peer, 200, result);
+                return;
+            }
             if (request.path.equals("/api/calls/early-media") || request.path.startsWith("/api/calls/early-media?")) {
                 if (!AndroidEarlyMedia.supported(context)) { BridgeLog.info("vowlan_early_media_probe result=unsupported"); respond(peer, 404, "{}"); return; }
                 String query = new java.net.URI(request.path).getRawQuery();

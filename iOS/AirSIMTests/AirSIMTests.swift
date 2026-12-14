@@ -11,6 +11,20 @@ import WidgetKit
 import Intents
 @testable import AirSIM
 
+// AppModel reads and updates these shared preferences even for a simulated peer.
+// Keep each fixture's device list independent of test order and restore it after stop().
+@MainActor
+func isolateTestPairingDirectory() -> () -> Void {
+    let defaults = UserDefaults.standard
+    let keys = ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1",
+                "airsim.android-device-peripherals.v1", "airsim.sms-pairing-revision.v1"]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    for key in keys { defaults.removeObject(forKey: key) }
+    return {
+        for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+    }
+}
+
 final class SystemCallingIntentTests: XCTestCase {
     private func person(_ value: String, type: INPersonHandleType = .phoneNumber) -> INPerson {
         INPerson(personHandle: INPersonHandle(value: value, type: type), nameComponents: nil,
@@ -1450,6 +1464,8 @@ final class CloudStandbyLifecycleRegressionTests: XCTestCase {
     }
 
     func testForegroundIdleKeepsCloudDeviceCardWithoutRepeatingRelayQuery() async throws {
+        let restore = isolateTestPairingDirectory()
+        defer { restore() }
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.cloud); AndroidAgentBindingPreference.set(nil)
         defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }
@@ -4390,7 +4406,13 @@ final class AirSIMTests: XCTestCase {
         try transport.start(identity: .init(callID: "call-a", generation: 4),
                             mediaKey: Data(repeating: 7, count: 32))
         for _ in 0..<10 { transport.enqueueCapturedPCM(Data(repeating: 1, count: 320)) }
-        try await Task.sleep(for: .milliseconds(100))
+        // Encoding is serial off the main actor. Wait for the encoded frames,
+        // without assuming eight worker-to-main hops finish in 100 ms.
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while transport.queuedFrameCount < 8 && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(transport.queuedFrameCount, 8)
         XCTAssertEqual(transport.droppedFrameCount, 2)
         XCTAssertTrue(writer.writes.isEmpty)
@@ -5253,6 +5275,8 @@ final class AirSIMTests: XCTestCase {
     }
 
     func testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne() {
+        // With phone numbers visible the current layout fits four devices.
+        // Keep the cloud device on the next page to exercise the actual boundary.
         let agents = [
             AndroidAgentPresentation(
                 id: "samsung", deviceName: "Samsung Flip7", phoneNumber: "13800000000",
@@ -5263,6 +5287,16 @@ final class AirSIMTests: XCTestCase {
                 id: "oneplus", deviceName: "一加 12", phoneNumber: "13800000001",
                 agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
                 bluetoothOnline: true, isCurrent: true
+            ),
+            AndroidAgentPresentation(
+                id: "third", deviceName: "Phone 3", phoneNumber: nil,
+                agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
+                bluetoothOnline: false, isCurrent: false
+            ),
+            AndroidAgentPresentation(
+                id: "fourth", deviceName: "Phone 4", phoneNumber: nil,
+                agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
+                bluetoothOnline: false, isCurrent: false
             ),
             AndroidAgentPresentation(
                 id: "xiaomi", deviceName: "小米 15 Pro", phoneNumber: nil,
@@ -5279,13 +5313,15 @@ final class AirSIMTests: XCTestCase {
             idleStartedAt: Date(timeIntervalSince1970: 1)
         )
 
-        XCTAssertEqual(state.agents?.count, 2)
+        XCTAssertEqual(state.agentPageSize, 4)
+        XCTAssertEqual(state.agents?.map(\.id), ["samsung", "oneplus", "third", "fourth"])
         XCTAssertEqual(state.agents?.filter(\.isCurrent).map(\.id), ["oneplus"])
         XCTAssertEqual(state.agentDeviceName, "一加 12")
         XCTAssertEqual(state.agents?.first(where: { $0.id == "samsung" })?.transport, .vowlan)
         XCTAssertEqual(state.agents?.first(where: { $0.id == "oneplus" })?.transport, .bluetooth)
         let next = LiveActivityAgentSnapshot(agent: nil, pairedAgentCount: agents.count,
             agents: agents, currentID: "oneplus", page: 1)
+        XCTAssertEqual(next.agents.count, 1)
         XCTAssertEqual(next.agents.first?.id, "xiaomi")
         XCTAssertEqual(next.agents.first?.transport, .cloud)
     }
@@ -6801,6 +6837,8 @@ final class CloudAudioBufferPreferenceTests: XCTestCase {
 @MainActor
 final class CloudSIMSelectionTests: XCTestCase {
     func testCloudOnlyRosterSelectionDialAndSIMRemoval() async throws {
+        let restore = isolateTestPairingDirectory()
+        defer { restore() }
         let oldMode = ConnectionModePreference.selected()
         let oldBinding = AndroidAgentBindingPreference.selected()
         let oldTarget = CloudAgentTargetStore.last()

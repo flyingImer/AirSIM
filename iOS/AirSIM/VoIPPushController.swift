@@ -4,6 +4,7 @@ import Foundation
 import PushKit
 import Security
 import UIKit
+import UserNotifications
 
 enum VoIPPushPayloadError: LocalizedError {
     case unsupportedEvent
@@ -24,6 +25,7 @@ enum VoIPPushPayloadError: LocalizedError {
 }
 
 struct IncomingVoIPCall: Equatable, Sendable {
+    private(set) var directWake = false
     let agentID: String?
     let slotIndex: Int?
     let callID: String
@@ -56,6 +58,10 @@ struct IncomingVoIPCall: Equatable, Sendable {
         let expiresAt = Self.date(from: userInfo["expires_at"])
         if let expiresAt, expiresAt.timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate { throw VoIPPushPayloadError.expired }
 
+        directWake = userInfo["direct_wake"] as? Bool == true
+        if directWake, Self.positiveUInt64(from: userInfo["generation"]) != 1 {
+            throw VoIPPushPayloadError.unsupportedEvent
+        }
         callID = rawCallID
         agentID = userInfo["agent_id"] as? String
         slotIndex = (userInfo["slot_index"] as? Int).flatMap { $0 >= 0 ? $0 : nil }
@@ -985,6 +991,40 @@ struct IncomingRemoteSMS: Equatable, Sendable {
     }
 }
 
+/// Explicit Apple-only exception to the local profile. The existing Relay gate
+/// must stay closed. One pairing, never a broadcast to all discovered agents.
+enum DirectWakeBinding {
+    static let key = "airsim.c2.pairing"
+    static let statusKey = "airsim.c2.status"
+    static var eligible: VoWLANPairingRecord? {
+        let peers = VoWLANPairingRecordStore.records().filter { PairedAndroidDeviceStore.permits($0.agentID) }
+        guard peers.count == 1, let peer = peers.first,
+              UserDefaults.standard.bool(forKey: RelayEgressGate.persistenceKey),
+              ConnectionModePreference.selected() == .vowlan else { return nil }
+        return peer
+    }
+    static var current: VoWLANPairingRecord? {
+        guard let id = UserDefaults.standard.string(forKey: key), !id.isEmpty,
+              let peer = eligible, peer.id == id else { return nil }
+        return peer
+    }
+    static var wantsPush: Bool { CloudSignalingPreference.isEnabled() || current != nil }
+
+    static func matches(_ route: LocalAgentRoute, agent: String) -> Bool {
+        guard let peer = current, peer.agentID == agent, let credential = route.credential else { return false }
+        return VoWLANPairingRecordStore.pairingID(for: credential, agentID: agent) == peer.id
+    }
+
+    static func accepts(_ call: IncomingVoIPCall, peer: String? = current?.agentID, now: Date = Date()) -> Bool {
+        guard let peer, call.directWake, call.agentID == peer, call.generation == 1,
+              call.callID == call.uuid.uuidString.lowercased(), let expiry = call.expiresAt,
+              expiry > now, expiry.timeIntervalSince(now) <= 35,
+              call.number == nil, call.callerName == nil, !call.isVirtual,
+              !call.isOutgoing, call.authenticatedMediaURL == nil else { return false }
+        return true
+    }
+}
+
 /// PushKit 是被系统挂起或终止后恢复 CallKit 的入口；本地长轮询仍作为前台兜底。
 @MainActor
 final class VoIPPushController: NSObject {
@@ -1029,7 +1069,7 @@ final class VoIPPushController: NSObject {
             self.registry = registry
         }
         let enabled = CloudSignalingPreference.isEnabled()
-        registry?.desiredPushTypes = enabled ? [.voIP] : []
+        registry?.desiredPushTypes = DirectWakeBinding.wantsPush ? [.voIP] : []
         if enabled { startActivityKitRegistration() }
     }
 
@@ -1039,7 +1079,7 @@ final class VoIPPushController: NSObject {
         registrationRetryTask = nil
         registrationPending = false
 
-        if enabled {
+        if enabled || DirectWakeBinding.current != nil {
             start()
             UIApplication.shared.registerForRemoteNotifications()
             Task { await syncRegistration() }
@@ -1175,6 +1215,7 @@ final class VoIPPushController: NSObject {
     func clearAlertToken() {
         UserDefaults.standard.removeObject(forKey: Keys.alertToken)
         resetRegistrationBackoff()
+        if DirectWakeBinding.current != nil { Task { await syncRegistration() } }
     }
 
     func storeWatchVoIPRegistration(token: String, bundleID: String) {
@@ -1225,7 +1266,98 @@ final class VoIPPushController: NSObject {
         Task { await syncRegistration() }
     }
 
+    private var directRevision: Int64 = 0
+    private var directLast: (fingerprint: Data, date: Date)?
+    private var directRetry: Task<Void, Never>?
+
+    func configureDirectWake(_ enabled: Bool) {
+        let defaults = UserDefaults.standard
+        let old = defaults.string(forKey: DirectWakeBinding.key) ?? ""
+        directLast = nil
+        directRetry?.cancel()
+        if enabled {
+            guard let peer = DirectWakeBinding.eligible else { return }
+            defaults.set(peer.id, forKey: DirectWakeBinding.key)
+            defaults.set("等待两种 Apple 令牌和 Android 连接", forKey: DirectWakeBinding.statusKey)
+            start()
+            UIApplication.shared.registerForRemoteNotifications()
+            Task {
+                _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                await syncRegistration()
+            }
+        } else {
+            defaults.removeObject(forKey: DirectWakeBinding.key)
+            defaults.set("本机已关闭。若安卓离线，请在安卓删除密钥。", forKey: DirectWakeBinding.statusKey)
+            setSignalingEnabled(CloudSignalingPreference.isEnabled())
+            guard let record = VoWLANPairingRecordStore.records().first(where: { $0.id == old }),
+                  let api = registrationAPIs?().first(where: { route in
+                      guard let c = route.route.credential else { return false }
+                      return VoWLANPairingRecordStore.pairingID(for: c, agentID: record.agentID) == old
+                  }) else { return }
+            let fields = directFields(record.agentID, enabled: false)
+            Task {
+                try? await unregisterDirect(api, fields: fields)
+            }
+        }
+    }
+
+    private func unregisterDirect(_ api: AirSIMAPI, fields: [String: String]) async throws {
+        try await api.registerDirectWake(fields)
+        if UserDefaults.standard.string(forKey: DirectWakeBinding.key) == nil {
+            UserDefaults.standard.set("两端已停用。可在安卓删除签名密钥。", forKey: DirectWakeBinding.statusKey)
+        }
+    }
+
+    private func directFields(_ agent: String, enabled: Bool) -> [String: String] {
+        let defaults = UserDefaults.standard
+        let revisionKey = "airsim.c2.revision"
+        directRevision = max(Int64(Date().timeIntervalSince1970 * 1000),
+                             Int64(defaults.integer(forKey: revisionKey)) + 1)
+        defaults.set(directRevision, forKey: revisionKey)
+        return ["agent": agent, "revision": String(directRevision),
+                "bundle": Bundle.main.bundleIdentifier ?? "", "environment": APNsEnvironment.current,
+                "enabled": enabled ? "1" : "0",
+                "voice": enabled ? (defaults.string(forKey: Keys.token) ?? "") : "",
+                "alert": enabled ? (defaults.string(forKey: Keys.alertToken) ?? "") : ""]
+    }
+
+    private func syncDirectWake(_ peer: VoWLANPairingRecord, requested: AirSIMAPI?, retry: Bool = true) async {
+        let defaults = UserDefaults.standard
+        let apis = [requested].compactMap { $0 } + (registrationAPIs?() ?? [])
+        guard let api = apis.first(where: { DirectWakeBinding.matches($0.route, agent: peer.agentID) }) else {
+            defaults.set("等待已配对的 Android 通过 VoWLAN 连接", forKey: DirectWakeBinding.statusKey)
+            return
+        }
+        let fields = directFields(peer.agentID, enabled: true)
+        let fingerprint = Data(SHA256.hash(data: Data([peer.id, fields["bundle"] ?? "", APNsEnvironment.current,
+                                                       fields["voice"] ?? "", fields["alert"] ?? ""].joined(separator: "|").utf8)))
+        if let last = directLast, last.fingerprint == fingerprint, Date().timeIntervalSince(last.date) < 300 { return }
+        let revision = directRevision
+        do {
+            try await api.registerDirectWake(fields)
+            guard directRevision == revision, DirectWakeBinding.current?.id == peer.id else { return }
+            directLast = (fingerprint, Date())
+            let calls = fields["voice"] == "" ? "等待来电令牌" : "来电令牌已登记"
+            let sms = fields["alert"] == "" ? "等待短信令牌" : "短信令牌已登记"
+            defaults.set(calls + " · " + sms, forKey: DirectWakeBinding.statusKey)
+        } catch {
+            guard directRevision == revision, DirectWakeBinding.current?.id == peer.id else { return }
+            defaults.set("登记失败。检查 Android 密钥、配对、Bundle ID 和环境。", forKey: DirectWakeBinding.statusKey)
+            guard retry else { return }
+            directRetry?.cancel()
+            directRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self, self.directRevision == revision, DirectWakeBinding.current?.id == peer.id else { return }
+                await self.syncDirectWake(peer, requested: nil, retry: false)
+            }
+        }
+    }
+
     func syncRegistration(with requestedAPI: AirSIMAPI? = nil) async {
+        if let peer = DirectWakeBinding.current {
+            await syncDirectWake(peer, requested: requestedAPI)
+            return
+        }
         guard CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked else { return }
         var routes = registrationAPIs?() ?? []
         if let requestedAPI, !routes.contains(where: { $0.route == requestedAPI.route }) {
@@ -2012,6 +2144,7 @@ extension VoIPPushController: @preconcurrency PKPushRegistryDelegate {
             UserDefaults.standard.removeObject(forKey: Keys.token)
             PushDiagnostics.record("PushKit 推送令牌已失效", fields: ["failure_kind": "token_invalidated"])
             self?.resetRegistrationBackoff()
+            if DirectWakeBinding.current != nil { await self?.syncRegistration() }
         }
     }
 
@@ -2029,6 +2162,7 @@ extension VoIPPushController: @preconcurrency PKPushRegistryDelegate {
         PushDiagnostics.record("收到 PushKit 来电", fields: [
             "app_state": String(UIApplication.shared.applicationState.rawValue)])
         guard let call, controller.currentSystemCallUUID == call.uuid else { return }
+        guard !call.directWake else { return }
         WatchCallCoordinator.shared.publishIncoming(call)
         PushDiagnostics.record("已提交 Watch 来电镜像", fields: [
             "call_uuid": call.uuid.uuidString, "phone_report_state": controller.incomingSystemReportState])

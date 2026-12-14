@@ -187,13 +187,13 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
 		// SwiftUI 首屏 onAppear（锁屏 PushKit 唤醒时首屏可能永远不出现）。
 		WatchCallCoordinator.shared.start()
         // Install the PushKit receiver even when cloud signaling is disabled;
-        // start() keeps desiredPushTypes empty in that case (no registration).
+        // only explicit C2 or cloud signaling requests a token.
         VoIPPushController.shared.start()
-        if CloudSignalingPreference.isEnabled() {
+        if DirectWakeBinding.wantsPush {
             application.registerForRemoteNotifications()
         }
 #if DEBUG
-        print(!CloudSignalingPreference.isEnabled()
+        print(!DirectWakeBinding.wantsPush
             ? "[AirSIM Local] 已跳过 APNs 与 PushKit 注册"
             : "[AirSIM APNs] 已启动普通通知与 PushKit 注册")
 #endif
@@ -202,7 +202,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         // 首次授权弹窗可能晚于 didFinishLaunching 返回；回到前台时重新登记是幂等的。
-        guard CloudSignalingPreference.isEnabled() else { return }
+        guard DirectWakeBinding.wantsPush else { return }
         VoIPPushController.shared.start()
         application.registerForRemoteNotifications()
         Task { await VoIPPushController.shared.syncRegistration() }
@@ -212,7 +212,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
-        guard CloudSignalingPreference.isEnabled() else { return }
+        guard DirectWakeBinding.wantsPush else { return }
         VoIPPushController.shared.storeAlertToken(deviceToken)
 #if DEBUG
         print("[AirSIM APNs] 普通通知 token 已更新；字节数=\(deviceToken.count)")
@@ -223,7 +223,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         _ application: UIApplication,
         didFailToRegisterForRemoteNotificationsWithError error: Error
     ) {
-        guard CloudSignalingPreference.isEnabled() else { return }
+        guard DirectWakeBinding.wantsPush else { return }
         VoIPPushController.shared.clearAlertToken()
 #if DEBUG
         print("[AirSIM APNs] 普通通知 token 注册失败：\(error.localizedDescription)")
@@ -541,6 +541,22 @@ private final class ColdLaunchCallKitHandler: CallKitActionHandling {
         }
     }
     func callKitAnswer(origin: CallAnswerOrigin) async throws {
+        // A direct push must acquire the normal VoWLAN audio owner. Never
+        // answer an arbitrary ringing call via the legacy no-ID fallback.
+        if let push = CallKitController.shared.currentIncomingPush, push.directWake {
+            for _ in 0..<25 {
+                guard !Task.isCancelled, DirectWakeBinding.accepts(push),
+                      CallKitController.shared.currentSystemCallUUID == push.uuid else {
+                    throw DeviceCallRoutingError.stale
+                }
+                if let model = CallKitController.shared.handler as? AppModel {
+                    try await model.callKitAnswer(uuid: push.uuid, origin: origin)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            throw CallKitBridgeError.noReachableTransport
+        }
         if ConnectionModePreference.selected() == .bluetooth,
            CallKitController.shared.currentIncomingPush?.isVirtual != true {
             let uuid = CallKitController.shared.currentSystemCallUUID
@@ -571,6 +587,13 @@ private final class ColdLaunchCallKitHandler: CallKitActionHandling {
         }
     }
     func callKitEnd() async throws {
+        if let push = CallKitController.shared.currentIncomingPush, push.directWake {
+            guard let api = await availableSamsungAPI() else { throw CallKitBridgeError.noReachableTransport }
+            _ = try await api.resolveDirectWake(push)
+            guard CallKitController.shared.currentSystemCallUUID == push.uuid else { throw DeviceCallRoutingError.stale }
+            _ = try await api.rejectCall(callID: push.callID)
+            return
+        }
         if ConnectionModePreference.selected() == .bluetooth,
            CallKitController.shared.currentIncomingPush?.isVirtual != true {
             guard let model = CallKitController.shared.handler as? AppModel,

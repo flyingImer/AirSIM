@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct LocalCallControlBody: Encodable {
@@ -107,6 +108,7 @@ struct AirSIMAPI: Sendable {
 
     func health() async throws -> AgentHealth { try await get("api/health") }
     func resolvePushedCall(_ call: IncomingVoIPCall) async throws -> CallStatus {
+        if call.directWake { return try await resolveDirectWake(call) }
         do { return try await postDecoded("api/calls/resolve", ["call_id": call.callID,
             "call_uuid": call.uuid.uuidString.lowercased(), "generation": String(call.generation)]) }
         catch APIError.http(404, _) { throw APIError.unsupportedFeature("请更新安卓 AirSIM：当前网关缺少云端与局域网通话身份映射接口") }
@@ -569,3 +571,50 @@ enum APIError: LocalizedError {
 
 private struct APIErrorPayload: Decodable { let error: String? }
 private struct EmptyBody: Encodable {}
+
+/// C2 never sends tokens in a signed-but-cleartext VoWLAN body. Bind each
+/// authenticated response to one random request and separate the two operations.
+enum DirectWakeWire {
+    static func key(_ secret: Data, operation: String) -> SymmetricKey {
+        let tag = HMAC<SHA256>.authenticationCode(for: Data(("AirSIM-C2-v1/" + operation).utf8),
+                                                  using: SymmetricKey(data: secret))
+        return SymmetricKey(data: Data(tag))
+    }
+    static func seal(_ data: Data, key: SymmetricKey, request: String = "") throws -> String {
+        let box = try AES.GCM.seal(data, using: key, authenticating: Data(request.utf8))
+        guard let combined = box.combined else { throw VoWLANAuthError.invalidSecret }
+        return combined.base64EncodedString()
+    }
+    static func open(_ text: String, key: SymmetricKey, request: String) throws -> Data {
+        guard let data = Data(base64Encoded: text) else { throw VoWLANAuthError.invalidSecret }
+        return try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key, authenticating: Data(request.utf8))
+    }
+}
+
+extension AirSIMAPI {
+    private func directWakeRequest<T: Decodable>(_ operation: String, fields: [String: String]) async throws -> T {
+        guard let credential = route.credential else { throw VoWLANAuthError.invalidSecret }
+        let key = DirectWakeWire.key(credential.secret, operation: operation)
+        let box = try DirectWakeWire.seal(JSONEncoder().encode(fields), key: key)
+        let reply: [String: String] = try await postDecoded("api/push/direct-" + operation, ["box": box], timeout: 5)
+        let data = try DirectWakeWire.open(reply["box"] ?? "", key: key, request: box)
+        return try Self.decode(T.self, from: data)
+    }
+
+    func registerDirectWake(_ fields: [String: String]) async throws {
+        let reply: [String: String] = try await directWakeRequest("register", fields: fields)
+        guard reply["accepted"] == "1" else { throw VoWLANAuthError.invalidSecret }
+    }
+
+    func resolveDirectWake(_ call: IncomingVoIPCall) async throws -> CallStatus {
+        guard let agent = call.agentID, DirectWakeBinding.accepts(call),
+              DirectWakeBinding.matches(route, agent: agent) else { throw DeviceCallRoutingError.stale }
+        let status: CallStatus = try await directWakeRequest("resolve", fields: [
+            "agent": agent, "call_id": call.callID, "call_uuid": call.uuid.uuidString.lowercased(),
+            "generation": String(call.generation)])
+        guard DirectWakeBinding.accepts(call), DirectWakeBinding.matches(route, agent: agent),
+              status.lastPollError.isEmpty, let active = status.active, active.androidID == call.callID,
+              active.direction == "incoming", active.state == "incoming" else { throw DeviceCallRoutingError.stale }
+        return status
+    }
+}

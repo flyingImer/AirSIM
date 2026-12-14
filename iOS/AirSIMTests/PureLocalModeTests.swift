@@ -151,3 +151,35 @@ private extension PureLocalStatus {
         return copy
     }
 }
+
+final class DirectWakeTests: XCTestCase {
+    func testReplyIsBoundToOperationAndRequest() throws {
+        let secret = Data(repeating: 7, count: 32)
+        let key = DirectWakeWire.key(secret, operation: "register")
+        let response = "CQkJCQkJCQkJCQkJmUAncrW2iUBD5QqgBRnWIadOcOqwjPJqujhMZDMsH0s="
+        let data = try DirectWakeWire.open(response, key: key, request: "test-request")
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"accepted":"1"}"#)
+        XCTAssertThrowsError(try DirectWakeWire.open(response, key: key, request: "other"))
+        let other = DirectWakeWire.key(secret, operation: "resolve")
+        XCTAssertThrowsError(try DirectWakeWire.open(response, key: other, request: "test-request"))
+    }
+
+    func testOnlyAnExactFreshDirectCallCanRing() throws {
+        let now = Date()
+        let id = UUID().uuidString.lowercased()
+        var info: [AnyHashable: Any] = ["event": "incoming_call", "agent_id": "peer", "call_id": id,
+            "call_uuid": id, "generation": 1, "direct_wake": true, "expires_at": now.timeIntervalSince1970 + 25]
+        let call = try IncomingVoIPCall(userInfo: info, now: now)
+        XCTAssertTrue(DirectWakeBinding.accepts(call, peer: "peer", now: now))
+        XCTAssertFalse(DirectWakeBinding.accepts(call, peer: nil, now: now))
+        XCTAssertFalse(DirectWakeBinding.accepts(call, peer: "other", now: now))
+        XCTAssertFalse(DirectWakeBinding.accepts(call, peer: "peer", now: now.addingTimeInterval(26)))
+        for (key, value) in ["call_id": "replacement", "number": "fixture", "caller_name": "fixture"] {
+            var altered = info
+            altered[key] = value
+            XCTAssertFalse(DirectWakeBinding.accepts(try IncomingVoIPCall(userInfo: altered), peer: "peer", now: now))
+        }
+        info["generation"] = nil
+        XCTAssertThrowsError(try IncomingVoIPCall(userInfo: info, now: now))
+    }
+}

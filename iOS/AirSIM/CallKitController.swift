@@ -466,6 +466,15 @@ final class CallKitController: NSObject {
         reportIncomingIfNeeded(number: call.number, callerName: call.callerName,
                                source: "PushKit", genericHandle: call.isVirtual)
         handler?.callKitDidReceiveIncoming(call)
+        // No second VoIP push for cancellation. Local call events end it earlier.
+        if call.directWake, let deadline = call.expiresAt {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                guard let self, self.currentUUID == call.uuid, self.currentIncomingPush == call,
+                      !self.currentCallIsAnswered else { return }
+                self.reportCurrentCallEnded(reason: .unanswered)
+            }
+        }
     }
 
     /// Called directly on PushKit's main queue, before returning from its delegate.
@@ -536,7 +545,8 @@ final class CallKitController: NSObject {
         let localOwnerBusy = model?.ownsLocalCallPresentation == true
             || model?.cloudCallOwnsPrimaryPresentation == true
             || model?.deviceCallContext.admissionReservation != nil
-        if isAvailable, CloudSignalingPreference.isEnabled(),
+        let admitted = call.directWake ? DirectWakeBinding.accepts(call) : CloudSignalingPreference.isEnabled()
+        if isAvailable, admitted,
            !localOwnerBusy,
            currentUUID == nil || currentUUID == call.uuid,
            incomingDeduplicator.shouldAccept(callID: call.callID, uuid: call.uuid) {
@@ -551,7 +561,7 @@ final class CallKitController: NSObject {
         }
         PushDiagnostics.record("PushKit 来电未进入主通话展示", fields: [
             "callkit_available": String(isAvailable),
-            "signaling_enabled": String(CloudSignalingPreference.isEnabled()),
+            "signaling_enabled": String(admitted),
             "local_owner_busy": String(localOwnerBusy),
             "system_call_exists": String(currentUUID != nil)])
         report(call.uuid, update(number: call.number, callerName: call.callerName,

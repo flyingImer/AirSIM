@@ -313,7 +313,9 @@ struct RootView: View {
         .onChange(of: model.errorMessage) { _ in presentAppUpdateIfIdle() }
         .onAppear {
             if let info = OtherAndroidCallPresentationRequest.consume() { _ = model.openOtherDeviceCallNotification(info) }
-            if let sender = IncomingSMSPresentationRequest.consume() {
+            if IncomingSMSPresentationRequest.consumeInbox() {
+                openDirectInbox()
+            } else if let sender = IncomingSMSPresentationRequest.consume() {
                 openSMSConversation(sender)
             }
         }
@@ -321,6 +323,10 @@ struct RootView: View {
             model.reloadMessagesFromLocalStore()
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenSMSConversation)) { notification in
+            if IncomingSMSPresentationRequest.consumeInbox() {
+                openDirectInbox()
+                return
+            }
             let sender = IncomingSMSPresentationRequest.consume()
                 ?? notification.userInfo?["sender"] as? String
             guard let sender else {
@@ -554,6 +560,23 @@ struct RootView: View {
         showingConversation = false
         pendingSMSRecipient = number
         selectedTab = .messages
+    }
+
+    private func openDirectInbox() {
+        showingConversation = false
+        openMessagesDuringCall()
+        guard let peer = DirectWakeBinding.current else { return }
+        Task { @MainActor in
+            for attempt in 0..<8 {
+                guard DirectWakeBinding.current?.id == peer.id else { return }
+                if let (api, _) = await model.readyVoWLANRoute(waitForProbe: false),
+                   DirectWakeBinding.matches(api.route, agent: peer.agentID) {
+                    await model.loadMessagesFromAgent(silently: true, agentID: peer.agentID, reportingAgent: api)
+                    return
+                }
+                if attempt < 7 { try? await Task.sleep(for: .milliseconds(500)) }
+            }
+        }
     }
 
     private func openSMSConversation(_ sender: String) {

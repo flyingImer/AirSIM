@@ -654,11 +654,75 @@ public final class MainActivity extends Activity {
         return scroll(root);
     }
 
+    private static final int C2_KEY_REQUEST = 107;
+    private String[] pendingC2;
+
+    private void directWakeSettings() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(12));
+        form.addView(description(DirectWakeProvider.status(this)), matchWithTop(4));
+        form.addView(description("仅限专用 Apple 推送密钥。先用纯本地配对一台 iPhone。来电和新短信提示将发给 Apple，不含号码、短信正文或验证码。"), matchWithTop(8));
+        EditText team = input("Team ID", InputType.TYPE_CLASS_TEXT);
+        EditText kid = input("Key ID", InputType.TYPE_CLASS_TEXT);
+        EditText bundle = input("iPhone 主 App 的 Bundle ID", InputType.TYPE_CLASS_TEXT);
+        for (EditText field : new EditText[]{team, kid, bundle}) {
+            field.setSingleLine(true);
+            field.setSaveEnabled(false);
+            form.addView(field, matchWithTop(6));
+        }
+        android.widget.CheckBox production = new android.widget.CheckBox(this);
+        production.setText("生产环境（调试版默认使用 sandbox）");
+        form.addView(production);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(form);
+        new AlertDialog.Builder(this).setTitle("直连 + Apple 唤醒（C2）").setView(scroll)
+                .setNegativeButton("返回", null)
+                .setNeutralButton("停用并删除", (dialog, which) -> new AlertDialog.Builder(this)
+                        .setMessage("停止直连唤醒并删除手机内的签名密钥和令牌？原始 .p8 文件不会被删除。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("删除", (d, w) -> DIAGNOSTIC_WORKER.execute(() -> {
+                            try {
+                                DirectWakeProvider.remove(this);
+                                runOnUiThread(() -> toast("已停用并删除本机 C2 凭据"));
+                            } catch (Exception e) { runOnUiThread(() -> toast("删除未完成，请检查设备密钥库")); }
+                        })).show())
+                .setPositiveButton("导入 .p8", (dialog, which) -> {
+                    pendingC2 = new String[]{team.getText().toString().trim(), kid.getText().toString().trim(),
+                            bundle.getText().toString().trim(), production.isChecked() ? "production" : "sandbox"};
+                    Intent request = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("*/*").putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+                    try { startActivityForResult(request, C2_KEY_REQUEST); }
+                    catch (android.content.ActivityNotFoundException e) { pendingC2 = null; toast("无法打开本地文件选择器"); }
+                }).show();
+    }
+
+    private void finishDirectWakeImport(int result, Intent data) {
+        String[] fields = pendingC2;
+        pendingC2 = null;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri source = data.getData();
+        if (fields == null || !"content".equals(source.getScheme())) { toast("请重新选择本地密钥文件"); return; }
+        DIAGNOSTIC_WORKER.execute(() -> {
+            try (java.io.InputStream in = getContentResolver().openInputStream(source)) {
+                DirectWakeProvider.install(this, fields[0], fields[1], fields[2], fields[3], in);
+                runOnUiThread(() -> toast("密钥已导入。请在 iPhone 重新登记令牌，并移除手机上原始的 .p8 文件。"));
+            } catch (Exception | LinkageError e) {
+                runOnUiThread(() -> toast("导入失败。检查一对一纯本地配对、Team ID、Key ID、Bundle ID 和 P-256 私钥。"));
+            }
+        });
+    }
+
     private View settingsPage() {
         LinearLayout root = pageRoot();
         root.addView(pageTitle("设置", null));
 
         boolean standaloneRuntime = RuntimeMode.isStandalone(this);
+        if (standaloneRuntime && Build.VERSION.SDK_INT >= 34) {
+            TextView direct = secondaryButton("直连 + Apple 唤醒（C2）");
+            direct.setOnClickListener(v -> directWakeSettings());
+            root.addView(direct, matchWithTop(14));
+        }
         if(standaloneRuntime){
             root.addView(sectionTitle("本机电话与短信"),matchWithTop(18));
             LinearLayout nativeCard=card(SURFACE,22);nativeCard.setOrientation(LinearLayout.VERTICAL);nativeCard.setPadding(dp(16),dp(16),dp(16),dp(16));
@@ -2718,6 +2782,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == C2_KEY_REQUEST) { finishDirectWakeImport(result, data); return; }
         if (request == DIAGNOSTIC_TXT_REQUEST) {
             if (result == RESULT_OK && data != null && data.getData() != null) {
                 Uri destination = data.getData();

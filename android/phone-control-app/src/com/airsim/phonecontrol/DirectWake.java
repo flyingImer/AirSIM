@@ -7,7 +7,7 @@ import java.util.Base64;
 import java.util.UUID;
 
 /**
- * Offline design sample. No network, SMS access, real device tokens, or stored keys.
+ * C2 payload, call admission and signing core. No Android dependencies.
  * One peer, one SIM, one live inbound Telecom call. Feed only trusted local events.
  * A Request identifies the registration snapshot, never authorization to answer.
  */
@@ -26,6 +26,34 @@ final class DirectWake {
         }
     }
 
+    static boolean validToken(String token) {
+        return token != null && token.length() % 2 == 0 && token.matches("[a-f0-9]{32,512}");
+    }
+
+    static String destination(String environment, String token) {
+        if (!validToken(token)) throw new IllegalArgumentException();
+        return switch (environment) {
+            case "sandbox" -> "https://api.sandbox.push.apple.com/3/device/" + token;
+            case "production" -> "https://api.push.apple.com/3/device/" + token;
+            default -> throw new IllegalArgumentException();
+        };
+    }
+
+    static java.util.Map<String,String> headers(Request r, String jwt) {
+        return java.util.Map.of("authorization", "bearer " + jwt, "content-type", "application/json",
+                "apns-push-type", r.kind, "apns-topic", r.topic,
+                "apns-expiration", Integer.toString(r.expiration), "apns-priority", Integer.toString(r.priority));
+    }
+
+    static boolean acceptsRegistration(String expectedAgent, String expectedBundle, String environment,
+                                       long previous, String agent, String bundle, String env, long revision,
+                                       String voice, String alert, String enabled) {
+        return expectedAgent.equals(agent) && expectedBundle.equals(bundle) && environment.equals(env)
+            && revision > previous && revision < Long.MAX_VALUE
+            && ("1".equals(enabled) || ("0".equals(enabled) && voice.isEmpty() && alert.isEmpty()))
+            && (voice.isEmpty() || validToken(voice)) && (alert.isEmpty() || validToken(alert));
+    }
+
     private final String bundle, agent;
     private long revision;
     private boolean voice, alerts;
@@ -41,14 +69,20 @@ final class DirectWake {
         ++revision; voice = hasVoip; alerts = hasAlert; live = null;
     }
 
-    // receivedAt / deadline use epoch seconds for the wire. Production also needs
+    // Alert-only rotation must not invalidate a VoIP offer during a cold launch.
+    synchronized void refreshRegistration(boolean hasVoip, boolean hasAlert, boolean voiceChanged) {
+        if (voiceChanged) replaceRegistration(hasVoip, hasAlert);
+        else alerts = hasAlert;
+    }
+
+    // receivedAt / deadline use epoch seconds for the wire. Dispatch also checks
     // a monotonic local deadline. Capture on first ring, never extend on retry.
     synchronized Request incoming(UUID telecom, long generation, long receivedAt,
                                   long now, boolean stillRinging) {
         if (!voice || telecom == null || generation < 1 || !stillRinging ||
             receivedAt > now || now >= receivedAt + 25 || live != null) return null;
         long deadline = receivedAt + 25;
-        String json = "{\"aps\":{\"content-available\":1},\"event\":\"incoming_call\","
+        String json = "{\"aps\":{\"content-available\":1},\"event\":\"incoming_call\",\"direct_wake\":true,"
             + "\"agent_id\":\"" + agent + "\",\"call_id\":\"" + telecom + "\","
             + "\"call_uuid\":\"" + telecom + "\",\"generation\":" + generation
             + ",\"expires_at\":" + deadline + "}";
@@ -71,7 +105,7 @@ final class DirectWake {
     synchronized Request smsNotice() {
         if (!alerts) return null;
         return new Request("alert", bundle,
-            "{\"aps\":{\"alert\":{\"title\":\"AirSIM\",\"body\":\"有新短信，点按查看\"},\"sound\":\"default\"}}",
+            "{\"event\":\"incoming_sms\",\"aps\":{\"alert\":{\"title\":\"AirSIM\",\"body\":\"有新短信，点按查看\"},\"sound\":\"default\"}}",
             revision, null, 0, 0);
     }
 
@@ -85,7 +119,7 @@ final class DirectWake {
     private static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
 
     // PrivateKey may be a key handle. Do not package a signing key in an APK.
-    // In production cache by key ID + team + environment for ~45 minutes.
+    // The caller caches per signing configuration for 45 minutes.
     static String jwt(PrivateKey key, String kid, String team, long now) throws Exception {
         if (!kid.matches("[A-Z0-9]{10}") || !team.matches("[A-Z0-9]{10}") || now < 0)
             throw new IllegalArgumentException();

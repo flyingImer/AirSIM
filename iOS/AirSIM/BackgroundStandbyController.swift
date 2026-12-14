@@ -589,9 +589,11 @@ private final class ColdLaunchCallKitHandler: CallKitActionHandling {
     func callKitEnd() async throws {
         if let push = CallKitController.shared.currentIncomingPush, push.directWake {
             guard let api = await availableSamsungAPI() else { throw CallKitBridgeError.noReachableTransport }
-            _ = try await api.resolveDirectWake(push)
+            guard let target = try await api.resolveDirectWake(push).active?.id else {
+                throw DeviceCallRoutingError.stale
+            }
             guard CallKitController.shared.currentSystemCallUUID == push.uuid else { throw DeviceCallRoutingError.stale }
-            _ = try await api.rejectCall(callID: push.callID)
+            _ = try await api.rejectCall(callID: target)
             return
         }
         if ConnectionModePreference.selected() == .bluetooth,

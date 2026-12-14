@@ -157,6 +157,7 @@ final class StandaloneAgentGateway {
         JSONObject event = new JSONObject(json);
         NotificationForwarder.handle(context, event);
         applyCallEvent(event);
+        DirectWakeProvider.call(context, event);
         if (store.configured() && store.cloudEnabled()) {
             StandaloneAgentService.enqueueCallEvent(context, event.toString());
         }
@@ -166,7 +167,10 @@ final class StandaloneAgentGateway {
         JSONObject event = new JSONObject(json);
         var ingestion = smsStore.ingest(event, store.configured() && store.cloudEnabled(), System.currentTimeMillis());
         JSONObject message = ingestion.message().put("event", "incoming_sms");
-        if (ingestion.firstDelivery()) NotificationForwarder.handle(context, message);
+        if (ingestion.firstDelivery()) {
+            NotificationForwarder.handle(context, message);
+            DirectWakeProvider.sms(context);
+        }
         if (ingestion.changed()) {
             com.airsim.phonecontrol.voble.VoBLEGatewayService.publishSMS(context, message);
             agentEvents.advance();
@@ -548,6 +552,15 @@ final class StandaloneAgentGateway {
         }
         callEvents.advance();
         agentEvents.advance();
+    }
+
+    String directWakeSnapshot(String androidID) throws Exception {
+        synchronized (callsLock) {
+            if (activeCall == null || !androidID.equals(activeCall.optString("android_id"))
+                    || !"incoming".equals(activeCall.optString("state"))
+                    || !"incoming".equals(activeCall.optString("direction"))) throw new IllegalStateException();
+            return callSnapshot().put("history", new JSONArray()).toString();
+        }
     }
 
     private JSONObject callSnapshot() throws Exception {

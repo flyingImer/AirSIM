@@ -19,14 +19,10 @@ public final class Smoke {
     }
     static int send(HttpClient client, int port, DirectWake.Request r, String jwt) throws Exception {
         String token = ("voip".equals(r.kind) ? "a" : "b").repeat(64); // synthetic
-        var request = HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/3/device/" + token))
-            .timeout(Duration.ofSeconds(5))
-            .header("authorization", "bearer " + jwt)
-            .header("content-type", "application/json")
-            .header("apns-push-type", r.kind).header("apns-topic", r.topic)
-            .header("apns-expiration", Integer.toString(r.expiration))
-            .header("apns-priority", Integer.toString(r.priority))
-            .POST(HttpRequest.BodyPublishers.ofString(r.json)).build();
+        var builder = HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/3/device/" + token))
+            .timeout(Duration.ofSeconds(5));
+        DirectWake.headers(r, jwt).forEach(builder::header);
+        var request = builder.POST(HttpRequest.BodyPublishers.ofString(r.json)).build();
         var res = client.send(request, HttpResponse.BodyHandlers.ofString());
         if (res.version() != HttpClient.Version.HTTP_2) throw new AssertionError("h2");
         if (res.statusCode() == 410 && !res.body().contains("Unregistered"))
@@ -52,6 +48,26 @@ public final class Smoke {
         long now = Instant.now().getEpochSecond();
         String jwt = DirectWake.jwt(pair.getPrivate(),"TESTKEY000","TESTTEAM00",now);
         var d = new DirectWake(BUNDLE,AGENT);
+        String token = "a".repeat(64);
+        check(DirectWake.destination("sandbox",token).equals("https://api.sandbox.push.apple.com/3/device/"+token)
+            && DirectWake.destination("production",token).equals("https://api.push.apple.com/3/device/"+token), "pinned APNs hosts");
+        try { DirectWake.destination("invalid",token); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) { check(true, "no arbitrary endpoint"); }
+        check(!DirectWake.validToken(token+"/more") && !DirectWake.validToken("aa"),"strict token path");
+        check(DirectWake.acceptsRegistration(AGENT,BUNDLE,"sandbox",5,AGENT,BUNDLE,"sandbox",6,token,token,"1"),"paired revision");
+        check(!DirectWake.acceptsRegistration(AGENT,BUNDLE,"sandbox",6,AGENT,BUNDLE,"sandbox",6,token,token,"1"),"registration replay blocked");
+        check(!DirectWake.acceptsRegistration(AGENT,BUNDLE,"sandbox",5,AGENT,"wrong","sandbox",6,token,token,"1")
+            && !DirectWake.acceptsRegistration(AGENT,BUNDLE,"sandbox",5,AGENT,BUNDLE,"production",6,token,token,"1")
+            && !DirectWake.acceptsRegistration(AGENT,BUNDLE,"sandbox",5,"other",BUNDLE,"sandbox",6,token,token,"1"), "peer, topic and environment pinned");
+        byte[] secret = new byte[32]; java.util.Arrays.fill(secret,(byte)7);
+        String fixture = "CQkJCQkJCQkJCQkJmUAncrW2iUBD5QqgBRnWIadOcOqwjPJqujhMZDMsH0s=";
+        check(DirectWakeWire.open(secret,"register",fixture,"test-request").equals("{\"accepted\":\"1\"}"),"CryptoKit registration reply vector");
+        String sealed = DirectWakeWire.seal(secret,"register",token,"");
+        check(!sealed.contains(token) && token.equals(DirectWakeWire.open(secret,"register",sealed,"")), "encrypted token exchange");
+        for(String wrong : new String[]{"resolve","register"}) {
+            try { DirectWakeWire.open(secret,wrong,fixture,wrong.equals("resolve")?"test-request":"replay"); throw new AssertionError(); }
+            catch (GeneralSecurityException expected) { check(true,"reject swapped request or route"); }
+        }
         UUID a = UUID.randomUUID(), b = UUID.randomUUID();
         check(d.incoming(a,1,now,now,true)==null && d.smsNotice()==null, "unpaired suppresses both");
         d.replaceRegistration(true,true);

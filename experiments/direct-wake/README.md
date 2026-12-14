@@ -33,3 +33,17 @@ node experiments/direct-wake/check.mjs
 4. 在真机上验证 PushKit 冷启动、锁屏接听、挂断后重拨、双方有声、跨网恢复和短信收发。当前测试无法验证 Apple 是否接受推送、运营商语音、设备权限或零 Relay 流量。
 
 更多背景可参阅 [Apple PushKit](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)、[APNs 请求格式](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns) 和 [Tailscale DERP](https://tailscale.com/docs/reference/derp-servers)。
+
+## 自动构建
+
+推送到 `c2/direct-wake` 后，在 [GitHub Actions](https://github.com/flyingImer/AirSIM/actions) 查看同一提交的三个独立任务。新的推送会取消上一次未完成的任务。该分支不在 `main` 上安装手动触发器。首次使用 fork 时可能需要在 Actions 页面启用工作流。
+
+| 任务 | 验证范围 | 从仓库根目录复现 |
+| --- | --- | --- |
+| C2 | 模拟 APNs 和通话身份，检查模拟器选择逻辑 | `node experiments/direct-wake/check.mjs` 和 `python3 -B scripts/ci/test_iphone.py` |
+| Android | Standalone 测试、调试包构建、签名及应用 ID | 在 JDK 21、Android SDK 35、Build Tools 35.0.0 和最新命令行工具环境中运行 `bash scripts/ci/android.sh` |
+| iOS | 工程结构、PushKit 与 CallKit 处理、模拟器编译和 AirSIMTests | 安装 Xcode 27 和 iOS 模拟器后，按工作流顺序运行三个检查脚本和 `bash scripts/ci/ios.sh` |
+
+Android 任务成功后，在该次运行的 Artifacts 里下载 `Android-debug-<commit>`，保留 7 天。解压后用 `shasum -a 256 -c SHA256SUMS` 校验。调试包与原版使用相同应用 ID，每台新 runner 会生成临时签名，通常不能覆盖原版或上次的包。请勿为安装测试包直接删除正在使用的配对和短信数据。
+
+工作流只读仓库，不发布 Release，不需要开发者密钥。iOS 不生成可安装的 IPA。三项检查都通过也不能证明实机来电、双向音质、验证码权限和 APNs 送达。当前的 C2 推送实现仍在独立原型中。

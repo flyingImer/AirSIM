@@ -45,6 +45,7 @@ final class UNUserNotificationCenter {
     func removeDeliveredNotifications(withIdentifiers ids: [String]) { removed += ids }
     func removePendingNotificationRequests(withIdentifiers ids: [String]) { removed += ids }
 }
+enum DirectWakeBinding { static let key = "test.c2.pairing" }
 @MainActor enum CloudSignalingPreference {
     static var enabled = false
     static func isEnabled() -> Bool { enabled }
@@ -84,6 +85,10 @@ enum IncomingSMSNotificationTarget {
         let n = IncomingSMSNotifier(coordinator: c)
         let center = UNUserNotificationCenter.current()
         let local = SMSMessage(id: "local-lan", sourceAgentID: "A", deliveryID: "delivery1")
+        defaults.set("previous-pairing", forKey: DirectWakeBinding.key)
+        n.notify(message: local, displayName: "Contact", appIsActive: false)
+        check(center.requests.isEmpty, "C2 must suppress rich previews even while the pairing is stale")
+        defaults.removeObject(forKey: DirectWakeBinding.key)
         n.notify(message: local, displayName: "Contact", appIsActive: false)
         n.notify(message: .init(id: "local-ble", sourceAgentID: "A", deliveryID: "delivery1"), displayName: "Number", appIsActive: false)
         check(center.requests.count == 1, "LAN and BLE copies alert once, independent of record ID or display name")

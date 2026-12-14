@@ -1,7 +1,7 @@
 name: AirSIM C2
 on:
   push:
-    branches: [c2/direct-wake]
+    branches: [c2/direct-wake-v0.9.11]
 
 permissions:
   contents: read
@@ -61,10 +61,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check Xcode project and voice call handlers
+      - name: Check Xcode project, voice handlers and SMS notification privacy
         run: |
           sh iOS/scripts/test-xcode-project-integrity.sh
           sh iOS/scripts/test-pushkit-delivery.sh
           sh iOS/scripts/test-callkit-incoming-filter.sh
+          sh iOS/scripts/test-sms-identity.sh
+          sh iOS/scripts/test-notification-ownership.sh
       - name: Build AirSIM and run AirSIMTests without signing
         run: bash scripts/ci/ios.sh

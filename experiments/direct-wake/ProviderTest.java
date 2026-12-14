@@ -112,6 +112,18 @@ public final class ProviderTest {
         rejected("register",registration(2,VOICE,ALERT));
         StandaloneAgentStore.local = false;
         rejected("register",registration(4,VOICE,ALERT));
+        // v0.9.11 replaces the previous secret when the same installation
+        // pairs again. A replacement does not inherit provider authority.
+        StandaloneAgentStore.local = true;
+        exchange("register",registration(4,VOICE,ALERT));
+        VoWLANPairingStore.current = new VoWLANPairingStore.Record("rotated",6);
+        rejected("register",registration(5,VOICE,ALERT));
+        event(id,true); event(null,false);
+        check(DirectWakeHttp.count == 2);
+        VoWLANPairingStore.current = new VoWLANPairingStore.Record("paired",7);
+        rejected("register",registration(5,VOICE,ALERT));
+        event(id,true); event(null,false);
+        check(DirectWakeHttp.count == 2);
         System.out.println("DirectWakeProvider passed " + checks + " checks (fake device and transport)");
     }
 }
@@ -127,9 +139,10 @@ final class StandaloneAgentStore {
 }
 final class VoWLANPairingStore {
     static final Record PHONE = new Record("paired",5);
+    static Record current = PHONE;
     static boolean multiple;
     record Record(String id,long createdAtMillis) { byte[] secretCopy() { return new byte[32]; } }
-    static List<Record> records(Context c) { return multiple ? List.of(PHONE,PHONE) : List.of(PHONE); }
+    static List<Record> records(Context c) { return multiple ? List.of(PHONE,PHONE) : List.of(current); }
 }
 final class CallRepository {
     static String id;

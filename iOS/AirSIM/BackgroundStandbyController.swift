@@ -1079,6 +1079,12 @@ final class SMSNotificationCoordinator {
         var localIdentifier: String? = nil
         var touchedAt: Date
     }
+    // Re-pairing can rotate the VoWLAN secret before C2 is re-authorized.
+    // A stale binding must never make a plaintext local preview eligible.
+    var hidesLocalPreview: Bool {
+        defaults.string(forKey: DirectWakeBinding.key)?.isEmpty == false
+    }
+
     private let keyName = "airsim.sms.notification-ledger.v1"
     private let defaults: UserDefaults
     private var entries: [String: Entry]
@@ -1241,7 +1247,7 @@ final class IncomingSMSNotifier {
     func notify(message: SMSMessage, displayName: String, appIsActive: Bool) {
         // The generic Apple alert owns C2 notifications. A concurrent local
         // poll must not add a second banner containing the sender or a code.
-        guard DirectWakeBinding.current == nil, !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
+        guard !coordinator.hidesLocalPreview, !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
         guard !coordinator.hasPush(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
 
@@ -1275,7 +1281,7 @@ final class IncomingSMSNotifier {
     }
 
     private func post(message: SMSMessage, displayName: String) {
-        guard DirectWakeBinding.current == nil else { return }
+        guard !coordinator.hidesLocalPreview else { return }
         let carrier = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.deliveryID,
             sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
         guard let claim = coordinator.claimLocal(

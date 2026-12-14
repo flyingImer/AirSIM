@@ -153,6 +153,20 @@ private extension PureLocalStatus {
 }
 
 final class DirectWakeTests: XCTestCase {
+    @MainActor
+    func testRePairingCannotRestoreLocalSMSPreviewsImplicitly() throws {
+        let name = "AirSIM.C2.preview." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let coordinator = SMSNotificationCoordinator(defaults: defaults)
+        XCTAssertFalse(coordinator.hidesLocalPreview)
+        defaults.set("retired-pair", forKey: DirectWakeBinding.key)
+        XCTAssertTrue(coordinator.hidesLocalPreview)
+        XCTAssertTrue(SMSNotificationCoordinator(defaults: defaults).hidesLocalPreview)
+        defaults.removeObject(forKey: DirectWakeBinding.key)
+        XCTAssertFalse(coordinator.hidesLocalPreview)
+    }
+
     func testGenericSMSOpensTheInboxOnceWithoutReusingAnOldSender() throws {
         let name = "AirSIM.C2.tests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

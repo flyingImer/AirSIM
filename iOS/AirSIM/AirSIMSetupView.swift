@@ -868,7 +868,12 @@ struct AirSIMSettingsView: View {
                     Text((Bundle.main.bundleIdentifier ?? "") + " · " + APNsEnvironment.current)
                         .font(.caption).textSelection(.enabled)
                 }
-                if !directStatus.isEmpty { Text(directStatus).font(.footnote) }
+                if !directPairing.isEmpty && DirectWakeBinding.current == nil {
+                    Text("C2 已暂停，短信预览仍隐藏。检查纯本地和 VoWLAN。若已重新配对，请在 Android 重新导入专用密钥，然后在此关闭并重新开启 C2。")
+                        .font(.footnote)
+                } else if !directStatus.isEmpty {
+                    Text(directStatus).font(.footnote)
+                }
             } footer: {
                 Text("先开启纯本地模式，选择 VoWLAN，并只配对一台 Android。另行允许 Android 直连 Apple 发送来电和新短信提示。短信正文和号码不进入推送。关闭时请保持两端在线。")
             }

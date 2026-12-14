@@ -527,6 +527,8 @@ final class VoBLEMultiDeviceTests: XCTestCase {
     }
 
     func testUnboundBluetoothPeersExposeDialDeviceSelectionAndBindOnlyChosenPhone() {
+        let restore = isolateTestPairingDirectory()
+        defer { restore() }
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.bluetooth); AndroidAgentBindingPreference.set(nil)
         defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }

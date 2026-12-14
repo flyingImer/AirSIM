@@ -6554,17 +6554,33 @@ final class AllTransportEarlyMediaTests: XCTestCase {
                               startedAt: Date(), updatedAt: Date(), endedAt: nil, missed: false)
         audio.updateCallTone(for: call)
         XCTAssertEqual(tone.sessionConfigurations, [false], "Cloud wait tone must not replace CallKit's playAndRecord category")
+        // The controller verifies the route asynchronously after applying the override.
+        // Wait for a new physical override AND its published state. After engine
+        // replacement the old published value alone can still look correct.
+        @MainActor func waitForRoute(_ target: Bool, after previousCount: Int) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while ContinuousClock.now < deadline {
+                if overrides.count > previousCount, overrides.last == target, speaker == target,
+                   audio.speakerEnabled == target, !audio.speakerRoutePending { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("Speaker route did not settle after a fresh override for target \(target)")
+        }
+
+        let initialCount = overrides.count
         audio.setSpeakerEnabled(true)
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitForRoute(true, after: initialCount)
         XCTAssertTrue(audio.speakerEnabled)
         speaker = false // Engine replacement temporarily resets the physical route.
+        let beforeReplacement = overrides.count
         audio.retryRequestedSpeakerRoute()
         audio.retryRequestedSpeakerRoute() // A cancelled retry must not clear its replacement.
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitForRoute(true, after: beforeReplacement)
         XCTAssertTrue(audio.speakerEnabled)
         XCTAssertFalse(audio.speakerRoutePending)
+        let beforeToggle = overrides.count
         audio.toggleSpeakerRoute()
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitForRoute(false, after: beforeToggle)
         XCTAssertFalse(audio.speakerEnabled)
         XCTAssertEqual(overrides.last, false)
         audio.stopCallTone(deactivateSession: false)
